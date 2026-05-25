@@ -1,1 +1,38 @@
+# macOS
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Arduino build artifacts
+build/
+*.hex
+*.elf
+*.bin
+*.eep
+*.lst
+*.lss
+*.map
+*.o
+*.d
+*.a
+
+# Arduino IDE / arduino-cli
+.build/
+.cache/
+*.tmp
+*.bak
+
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+.clang_complete
+.gcc-flags.json
+
+# Editors
+*.swp
+*.swo
+*~
+.idea/
