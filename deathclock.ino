@@ -2,13 +2,14 @@
 // Shows percent of life lived (Jan 14 1990 -> Jan 14 2050) as "NN.NN%".
 // Wakes on WDT every 8s, redraws once per calendar day.
 //
-// Pin map (5 GPIO, temporal sharing):
-//   PB0 = SDA (RTC) / DIN (panel)
-//   PB1 = CS  (panel)
-//   PB2 = SCL (RTC) / CLK (panel)
-//   PB3 = DC   (panel)
-//   PB4 = BUSY (panel, input)
+// Pin map (ATtiny85 physical pin numbers):
+//   Pin 2 = BTN  (hard-refresh button, active LOW to GND, internal pullup)
+//   Pin 3 = DC   (panel)
+//   Pin 5 = SDA (RTC) / DIN (panel) -- overloaded
+//   Pin 6 = CLK  (panel)
+//   Pin 7 = SCL (RTC) / CS  (panel) -- overloaded
 // Panel RST is tied directly to VCC; SSD1681 internal POR handles startup.
+// Panel BUSY is left unconnected; worst-case fixed delays replace polling.
 
 #include <Wire.h>
 #include <RTClib.h>
@@ -19,11 +20,13 @@
 #include "font.h"
 
 // ---- Pins -----------------------------------------------------------------
-static const uint8_t PIN_DIN  = 0;  // PB0
-static const uint8_t PIN_CS   = 1;  // PB1
-static const uint8_t PIN_CLK  = 2;  // PB2
-static const uint8_t PIN_DC   = 3;  // PB3
-static const uint8_t PIN_BUSY = 4;  // PB4
+// Values are Arduino digital pin numbers; mapping to ATtiny85 physical pins
+// shown in the comment column.
+static const uint8_t PIN_DIN = 0;  // physical pin 5
+static const uint8_t PIN_CLK = 1;  // physical pin 6
+static const uint8_t PIN_CS  = 2;  // physical pin 7
+static const uint8_t PIN_BTN = 3;  // physical pin 2 (active LOW)
+static const uint8_t PIN_DC  = 4;  // physical pin 3
 
 // ---- Life span ------------------------------------------------------------
 static const uint16_t BIRTH_Y = 1990;
@@ -37,14 +40,22 @@ static const uint8_t  DEATH_D = 14;
 static const uint16_t DISP_W       = 200;
 static const uint16_t DISP_H       = 200;
 static const uint8_t  DISP_W_BYTES = DISP_W / 8;  // 25
-static const uint16_t BUSY_TIMEOUT_MS = 5000;     // safety cap if BUSY never falls
 
-// Layout: "NN.NN%" — six Waveshare Font24 glyphs (17x24), centered on 200x200.
-static const uint8_t GLYPH_X0 = (DISP_W - 6 * FONT_W) / 2;  // 49
+// Worst-case waits in lieu of polling BUSY. SSD1681 datasheet + Waveshare
+// reference timings; padded ~25%.
+static const uint16_t WAIT_RESET_MS    = 20;    // SW reset
+static const uint16_t WAIT_LUT_LOAD_MS = 2200;  // 0x22 0xB1 + 0x20
+static const uint16_t WAIT_FAST_MS     = 1000;  // 0x22 0xC7 + 0x20
+static const uint16_t WAIT_FULL_MS     = 2500;  // 0x22 0xF7 + 0x20
+
+// DEBUG layout: "HH.MM.SS" — eight Waveshare Font24 glyphs (17x24), centered.
+static const uint8_t GLYPH_COUNT = 8;
+static const uint8_t GLYPH_X0 = (DISP_W - GLYPH_COUNT * FONT_W) / 2;  // 32
 static const uint8_t GLYPH_Y0 = (DISP_H - FONT_H) / 2;      // 88
 
 static RTC_DS3231 rtc;
 static uint8_t lastDrawnDay = 0;  // 0 == "never drawn", forces redraw on boot
+static volatile bool hardRefreshRequested = false;
 
 // ---- Time math (integer, no floats) ---------------------------------------
 static bool isLeap(uint16_t y) {
@@ -64,6 +75,7 @@ static uint32_t daysSinceY1(uint16_t y, uint8_t m, uint8_t d) {
   return days;
 }
 
+__attribute__((unused))
 static uint16_t fractionLived(const DateTime &now) {
   uint32_t birth = daysSinceY1(BIRTH_Y, BIRTH_M, BIRTH_D);
   uint32_t death = daysSinceY1(DEATH_Y, DEATH_M, DEATH_D);
@@ -74,11 +86,11 @@ static uint16_t fractionLived(const DateTime &now) {
 }
 
 // ---- Bit-banged SPI to SSD1681 (direct PORTB, MSB first, mode 0) ----------
-// PB0=DIN, PB1=CS, PB2=CLK, PB3=DC, PB4=BUSY
-#define M_DIN _BV(PB0)
-#define M_CS  _BV(PB1)
-#define M_CLK _BV(PB2)
-#define M_DC  _BV(PB3)
+// PORTB bit positions for the panel lines (pin 2 is the button, not panel).
+#define M_DIN _BV(PB0)  // physical pin 5
+#define M_CLK _BV(PB1)  // physical pin 6
+#define M_CS  _BV(PB2)  // physical pin 7
+#define M_DC  _BV(PB4)  // physical pin 3
 
 static inline void spiByte(uint8_t v) {
   for (uint8_t i = 0; i < 8; i++) {
@@ -104,28 +116,18 @@ static void panelData(uint8_t d) {
   PORTB |= M_CS;
 }
 
-static void panelWaitBusy() {
-  // SSD1681 BUSY: HIGH while operation in progress, LOW when done.
-  uint32_t start = millis();
-  while (digitalRead(PIN_BUSY) == HIGH) {
-    if (millis() - start > BUSY_TIMEOUT_MS) return;
-  }
-}
-
 static void panelInit() {
-  // Pin directions for SPI phase.
-  pinMode(PIN_DIN,  OUTPUT);
-  pinMode(PIN_CLK,  OUTPUT);
-  pinMode(PIN_CS,   OUTPUT);
-  pinMode(PIN_DC,   OUTPUT);
-  pinMode(PIN_BUSY, INPUT);
+  // Pin directions for SPI phase. PIN_BTN is left alone (configured in setup()).
+  pinMode(PIN_DIN, OUTPUT);
+  pinMode(PIN_CLK, OUTPUT);
+  pinMode(PIN_CS,  OUTPUT);
+  pinMode(PIN_DC,  OUTPUT);
   digitalWrite(PIN_CS,  HIGH);
   digitalWrite(PIN_CLK, LOW);
 
   // Mimics Waveshare's official 1.54" V2 (GDEH0154D67 / SSD1681) reference.
-  panelWaitBusy();
   panelCmd(0x12);                 // SW reset
-  panelWaitBusy();
+  delay(WAIT_RESET_MS);
 
   panelCmd(0x01);                 // Driver output control
   panelData(0xC7); panelData(0x00); panelData(0x00);
@@ -143,17 +145,18 @@ static void panelInit() {
 
   panelCmd(0x22); panelData(0xB1);                       // Load temp + LUT
   panelCmd(0x20);                                        // Master activation
-  panelWaitBusy();
+  delay(WAIT_LUT_LOAD_MS);
 
   panelCmd(0x4E); panelData(0x00);                       // RAM X counter = 0
   panelCmd(0x4F); panelData(0xC7); panelData(0x00);      // RAM Y counter = 199
-  panelWaitBusy();
 }
 
-static void panelRefresh() {
-  panelCmd(0x22); panelData(0xF7);  // Full refresh sequence
+static void panelRefresh(bool full) {
+  // 0xF7 = full sequence (temp + OSC + LUT), used for hard refresh to clear
+  // any ghosting. 0xC7 = LUT + display only (fast), used for routine redraws.
+  panelCmd(0x22); panelData(full ? 0xF7 : 0xC7);
   panelCmd(0x20);                   // Master activation
-  panelWaitBusy();
+  delay(full ? WAIT_FULL_MS : WAIT_FAST_MS);
 }
 
 static void panelDeepSleep() {
@@ -179,17 +182,17 @@ static void panelDeepSleep() {
 // Writes the same image to BOTH the current (0x24) and previous (0x26)
 // RAM buffers, because the SSD1681 full-refresh displays the diff between
 // them and 0x26 powers up with random contents.
-static void panelDraw(uint16_t value) {
-  // value is 0..9999 == NN.NN percent.
-  uint8_t whole = value / 100;            // 0..99
-  uint8_t frac  = value % 100;            // 0..99
-  const uint8_t *glyphs[6] = {
-    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[whole / 10]),
-    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[whole % 10]),
+static void panelDraw(uint8_t hh, uint8_t mm, uint8_t ss) {
+  // DEBUG: render "HH.MM.SS" (dot used as separator -- no colon glyph).
+  const uint8_t *glyphs[GLYPH_COUNT] = {
+    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[hh / 10]),
+    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[hh % 10]),
     FONT_DOT,
-    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[frac / 10]),
-    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[frac % 10]),
-    FONT_PERCENT,
+    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[mm / 10]),
+    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[mm % 10]),
+    FONT_DOT,
+    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[ss / 10]),
+    (const uint8_t *)pgm_read_ptr(&FONT_DIGIT[ss % 10]),
   };
 
   for (uint8_t pass = 0; pass < 2; pass++) {
@@ -211,7 +214,7 @@ static void panelDraw(uint16_t value) {
 
       // Map this panel row to a logical X (the glyph-space column).
       uint8_t lx = (uint8_t)py;
-      if (lx >= GLYPH_X0 && lx < GLYPH_X0 + 6 * FONT_W) {
+      if (lx >= GLYPH_X0 && lx < GLYPH_X0 + GLYPH_COUNT * FONT_W) {
         uint8_t rel = lx - GLYPH_X0;
         uint8_t g = rel / FONT_W;
         uint8_t gx = rel % FONT_W;
@@ -243,14 +246,28 @@ static DateTime readRtc() {
   rtc.begin();
   DateTime now = rtc.now();
   // Hand pins back: stop driving SDA/SCL so panel SPI can take over.
+  // The two USI lines are SDA (pin 5, overloaded with DIN) and SCL (pin 7,
+  // overloaded with CS).
   USICR = 0;           // disable USI
   pinMode(PIN_DIN, INPUT);
-  pinMode(PIN_CLK, INPUT);
+  pinMode(PIN_CS,  INPUT);
   return now;
 }
 
-// ---- Watchdog sleep -------------------------------------------------------
+// ---- Wake sources ---------------------------------------------------------
 ISR(WDT_vect) { /* just wake */ }
+
+ISR(PCINT0_vect) {
+  // Active-low button on physical pin 2. Read in the ISR so a transient
+  // blip doesn't latch.
+  if ((PINB & _BV(PB3)) == 0) hardRefreshRequested = true;
+}
+
+static void setupButton() {
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  GIMSK |= _BV(PCIE);     // enable pin-change interrupts
+  PCMSK |= _BV(PCINT3);   // unmask physical pin 2
+}
 
 static void setupWdt8s() {
   cli();
@@ -271,11 +288,12 @@ static void sleepNow() {
 
 // ---- Main -----------------------------------------------------------------
 static void redrawIfNeeded(const DateTime &now) {
-  if (now.day() == lastDrawnDay) return;
-  uint16_t v = fractionLived(now);
+  bool hard = hardRefreshRequested;
+  hardRefreshRequested = false;
+  // DEBUG: refresh every loop (3 s) and render current wall time.
   panelInit();
-  panelDraw(v);
-  panelRefresh();
+  panelDraw(now.hour(), now.minute(), now.second());
+  panelRefresh(hard);
   panelDeepSleep();
   lastDrawnDay = now.day();
 }
@@ -287,6 +305,8 @@ void setup() {
   power_timer1_disable();
   // Timer0 stays on -- millis()/delay() need it.
 
+  setupButton();
+
   DateTime now = readRtc();
   redrawIfNeeded(now);
 
@@ -294,7 +314,12 @@ void setup() {
 }
 
 void loop() {
-  sleepNow();             // wake every ~8 s
+  // DEBUG: 3 s poll loop instead of WDT sleep. Polls the button so a press
+  // during the delay window is picked up immediately rather than dropped.
+  for (uint16_t i = 0; i < 300 && !hardRefreshRequested; i++) {
+    if (digitalRead(PIN_BTN) == LOW) hardRefreshRequested = true;
+    delay(10);
+  }
   DateTime now = readRtc();
   redrawIfNeeded(now);
 }
